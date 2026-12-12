@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -10,13 +11,14 @@ from typing import Protocol
 import keyring
 from keyring.backend import KeyringBackend
 from keyring.backends.chainer import ChainerBackend
-from PySide6.QtCore import QSettings, QStandardPaths
+from PySide6.QtCore import QSettings, QStandardPaths, QUrl
 
 from linkforge.config import MODEL_PROVIDERS
 
 logger = logging.getLogger(__name__)
 
 CREDENTIAL_SERVICE = "LinkForge.GUI"
+CUSTOM_MODEL_PROVIDER = "custom-openai"
 _SETTINGS_PREFIX = "gui/"
 _NATIVE_BACKEND_MODULES = {
     "keyring.backends.Windows",
@@ -34,6 +36,31 @@ def default_profile_dir() -> str:
     return str(Path(root) / "LinkForge" / "browser-profile")
 
 
+def custom_api_base_url(value: str) -> str:
+    """校验中转站的 API 根地址，并统一 SDK 使用的尾部斜杠。"""
+    url = QUrl(value.strip(), QUrl.ParsingMode.StrictMode)
+    if (
+        not url.isValid()
+        or url.scheme() not in {"http", "https"}
+        or not url.host()
+        or "@" in url.authority()
+        or url.hasQuery()
+        or url.hasFragment()
+    ):
+        return ""
+    endpoint = url.toString(QUrl.ComponentFormattingOption.FullyEncoded)
+    return endpoint if endpoint.endswith("/") else endpoint + "/"
+
+
+def _credential_account(provider: str, base_url: str) -> str | None:
+    if provider in MODEL_PROVIDERS:
+        return f"api_key:{provider}"
+    if provider == CUSTOM_MODEL_PROVIDER and (endpoint := custom_api_base_url(base_url)):
+        digest = hashlib.sha256(endpoint.encode("ascii")).hexdigest()
+        return f"api_key:{provider}:{digest}"
+    return None
+
+
 @dataclass(slots=True, repr=False)
 class UserSettings:
     """仅保存非机密 GUI 字段；空值保留首次运行的默认值。"""
@@ -42,6 +69,7 @@ class UserSettings:
     provider: str = ""
     model: str = ""
     profile_dir: str = ""
+    custom_base_url: str = ""
 
 
 class CredentialStore(Protocol):
@@ -111,7 +139,7 @@ class UserSettingsStore:
             return UserSettings()
 
     def save(self, settings: UserSettings) -> bool:
-        """仅在 GUI 校验通过后写入四个非机密字段。"""
+        """仅在 GUI 校验通过后写入非机密字段。"""
         try:
             if self._settings is None:
                 return False
@@ -137,22 +165,24 @@ class UserSettingsStore:
             logger.warning("Course progress could not be saved; this run can continue.")
             return False
 
-    def load_api_key(self, provider: str) -> str | None:
-        """只读取该服务商的凭据；缺失或已删除的密钥保持为空。"""
-        if provider not in MODEL_PROVIDERS:
+    def load_api_key(self, provider: str, *, base_url: str = "") -> str | None:
+        """只读取当前服务商或中转站地址对应的凭据。"""
+        account = _credential_account(provider, base_url)
+        if account is None:
             return None
         try:
-            return self._credentials.get_password(CREDENTIAL_SERVICE, f"api_key:{provider}")
+            return self._credentials.get_password(CREDENTIAL_SERVICE, account)
         except Exception:
             logger.warning("API Key could not be loaded from system credential storage.")
             return None
 
-    def save_api_key(self, provider: str, api_key: str) -> bool:
+    def save_api_key(self, provider: str, api_key: str, *, base_url: str = "") -> bool:
         """原生凭据存储无法保存时不提供明文回退。"""
-        if provider not in MODEL_PROVIDERS or not api_key:
+        account = _credential_account(provider, base_url)
+        if account is None or not api_key:
             return False
         try:
-            self._credentials.set_password(CREDENTIAL_SERVICE, f"api_key:{provider}", api_key)
+            self._credentials.set_password(CREDENTIAL_SERVICE, account, api_key)
             return True
         except Exception:
             logger.warning(

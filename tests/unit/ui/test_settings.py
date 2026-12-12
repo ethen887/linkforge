@@ -9,7 +9,13 @@ from keyring.backends.chainer import ChainerBackend
 from PySide6.QtCore import QSettings
 
 from linkforge.config import MODEL_PROVIDERS
-from linkforge.ui.settings import CREDENTIAL_SERVICE, SystemCredentialStore, UserSettings, UserSettingsStore
+from linkforge.ui.settings import (
+    CREDENTIAL_SERVICE,
+    CUSTOM_MODEL_PROVIDER,
+    SystemCredentialStore,
+    UserSettings,
+    UserSettingsStore,
+)
 from tests.fakes import FakeCredentialStore
 
 
@@ -41,12 +47,40 @@ def test_api_keys_are_isolated_and_never_written_to_qsettings(tmp_path: Path) ->
     for provider in MODEL_PROVIDERS:
         assert store.load_api_key(provider) == f"test-{provider}-key"
         assert (CREDENTIAL_SERVICE, f"api_key:{provider}") in credentials.set_calls
-    assert set(qsettings.allKeys()) == {"gui/course_url", "gui/provider", "gui/model", "gui/profile_dir"}
+    assert set(qsettings.allKeys()) == {
+        "gui/course_url",
+        "gui/provider",
+        "gui/model",
+        "gui/profile_dir",
+        "gui/custom_base_url",
+    }
     text = path.read_text(encoding="utf-8")
     assert "api_key" not in text
     for provider in MODEL_PROVIDERS:
         assert f"test-{provider}-key" not in text
     assert "test-" not in repr(store)
+
+
+def test_custom_api_keys_are_scoped_to_base_url(tmp_path: Path) -> None:
+    path = tmp_path / "settings.ini"
+    credentials = FakeCredentialStore()
+    store = UserSettingsStore(
+        settings=QSettings(str(path), QSettings.Format.IniFormat), credentials=credentials
+    )
+    endpoint = "https://relay.example.test/team/v1"
+    other_endpoint = "https://relay.example.test/other/v1"
+    settings = UserSettings(provider=CUSTOM_MODEL_PROVIDER, model="relay-model", custom_base_url=endpoint)
+    assert store.save(settings)
+    assert store.save_api_key("openai", "test-official-key")
+    assert store.save_api_key(CUSTOM_MODEL_PROVIDER, "test-custom-key", base_url=endpoint)
+    assert store.save_api_key(CUSTOM_MODEL_PROVIDER, "test-other-key", base_url=other_endpoint)
+    assert store.load_api_key(CUSTOM_MODEL_PROVIDER, base_url=endpoint + "/") == "test-custom-key"
+    assert store.load_api_key(CUSTOM_MODEL_PROVIDER, base_url=other_endpoint) == "test-other-key"
+    assert store.load_api_key(CUSTOM_MODEL_PROVIDER, base_url="https://another.example.test/v1") is None
+    assert store.load_api_key("openai", base_url=endpoint) == "test-official-key"
+    assert store.load() == settings
+    assert "api_key" not in path.read_text(encoding="utf-8")
+    assert "test-custom-key" not in path.read_text(encoding="utf-8")
 
 
 def test_course_checkpoint_survives_new_store_without_touching_other_preferences(tmp_path: Path) -> None:
