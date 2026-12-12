@@ -31,7 +31,13 @@ from linkforge.application.issues import RunIssue
 from linkforge.composition import create_application
 from linkforge.config import MODEL_PROVIDERS, BrowserConfig, ModelConfig, create_model_config
 from linkforge.ui.community import CommunityDialog
-from linkforge.ui.settings import UserSettings, UserSettingsStore, default_profile_dir
+from linkforge.ui.settings import (
+    CUSTOM_MODEL_PROVIDER,
+    UserSettings,
+    UserSettingsStore,
+    custom_api_base_url,
+    default_profile_dir,
+)
 from linkforge.ui.worker import ApplicationFactory, GuiLogHandler, RuntimeWorker
 
 logger = logging.getLogger(__name__)
@@ -150,9 +156,14 @@ class MainWindow(QMainWindow):
         for provider_key, provider_info in MODEL_PROVIDERS.items():
             display_name = _PROVIDER_DISPLAY_NAMES.get(provider_key, str(provider_info["display_name"]))
             self.provider_combo.addItem(display_name, provider_key)
+        self.provider_combo.addItem("自定义（OpenAI 兼容）", CUSTOM_MODEL_PROVIDER)
 
         self.model_edit = QLineEdit()
         self.model_edit.setObjectName("modelEdit")
+        self.base_url_edit = QLineEdit()
+        self.base_url_edit.setObjectName("baseUrlEdit")
+        self.base_url_edit.setPlaceholderText("例如 https://relay.example.test/v1")
+        self.base_url_edit.setToolTip("填写中转站提供的 API 根地址，通常以 /v1 结尾。")
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setObjectName("apiKeyEdit")
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -174,11 +185,12 @@ class MainWindow(QMainWindow):
         model_form.addRow("模型", self.model_edit)
         provider_model_layout.addLayout(provider_form)
         provider_model_layout.addLayout(model_form)
-        model_form_full = QFormLayout()
-        model_form_full.addRow("API Key", api_widget)
+        self._model_details_form = QFormLayout()
+        self._model_details_form.addRow("API 地址", self.base_url_edit)
+        self._model_details_form.addRow("API Key", api_widget)
         layout.addWidget(model_heading)
         layout.addLayout(provider_model_layout)
-        layout.addLayout(model_form_full)
+        layout.addLayout(self._model_details_form)
 
         browser_heading = QLabel("浏览器")
         browser_heading.setStyleSheet("font-weight: 600;")
@@ -205,13 +217,15 @@ class MainWindow(QMainWindow):
             self.course_url_edit,
             self.provider_combo,
             self.model_edit,
+            self.base_url_edit,
             self.api_key_edit,
             self.api_key_toggle,
             self.profile_dir_edit,
             self.profile_browse_button,
         )
-        self._set_default_model()
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        self.base_url_edit.textChanged.connect(self._clear_api_key)
+        self.base_url_edit.editingFinished.connect(self._on_base_url_edited)
         return layout
 
     def _build_controls(self) -> QHBoxLayout:
@@ -268,11 +282,6 @@ class MainWindow(QMainWindow):
         separator.setFrameShadow(QFrame.Shadow.Sunken)
         return separator
 
-    def _set_default_model(self) -> None:
-        provider = self.provider_combo.currentData()
-        if isinstance(provider, str):
-            self.model_edit.setText(str(MODEL_PROVIDERS[provider]["default_model"]))
-
     def _toggle_api_key(self, visible: bool) -> None:
         """切换 API Key 的明文/掩码显示，并同步按钮文案。"""
         mode = QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
@@ -283,28 +292,38 @@ class MainWindow(QMainWindow):
         settings = self._settings_store.load()
         self.course_url_edit.setText(settings.course_url)
         self.profile_dir_edit.setText(settings.profile_dir or default_profile_dir())
+        self.base_url_edit.setText(settings.custom_base_url)
         index = self.provider_combo.findData(settings.provider)
         if index >= 0:
             self.provider_combo.blockSignals(True)
             self.provider_combo.setCurrentIndex(index)
             self.provider_combo.blockSignals(False)
-            self._set_default_model()
-            if settings.model:
-                self.model_edit.setText(settings.model)
-        self._load_provider_api_key()
+        self._on_provider_changed()
+        if index >= 0 and settings.model:
+            self.model_edit.setText(settings.model)
 
     def _on_provider_changed(self) -> None:
-        self._set_default_model()
+        provider = self.provider_combo.currentData()
+        self._model_details_form.setRowVisible(self.base_url_edit, provider == CUSTOM_MODEL_PROVIDER)
+        defaults = MODEL_PROVIDERS.get(provider, {})
+        self.model_edit.setText(str(defaults.get("default_model", "")))
+        self._clear_api_key()
         self._load_provider_api_key()
 
-    def _load_provider_api_key(self) -> None:
-        # 在进行任何凭据查询前，先清空上一个服务商的密钥。
+    def _clear_api_key(self) -> None:
         self.api_key_edit.clear()
         self.api_key_toggle.setChecked(False)
         self._toggle_api_key(False)
+
+    def _on_base_url_edited(self) -> None:
+        if self.provider_combo.currentData() == CUSTOM_MODEL_PROVIDER and not self.api_key_edit.text():
+            self._load_provider_api_key()
+
+    def _load_provider_api_key(self) -> None:
         provider = self.provider_combo.currentData()
         if isinstance(provider, str):
-            self.api_key_edit.setText(self._settings_store.load_api_key(provider) or "")
+            api_key = self._settings_store.load_api_key(provider, base_url=self.base_url_edit.text())
+            self.api_key_edit.setText(api_key or "")
 
     def _choose_profile_directory(self) -> None:
         initial = self.profile_dir_edit.text().strip() or str(Path.home())
@@ -320,7 +339,9 @@ class MainWindow(QMainWindow):
             return
         settings, model_config, browser_config = validated
         saved_settings = self._settings_store.save(settings)
-        saved_key = self._settings_store.save_api_key(settings.provider, model_config.api_key)
+        saved_key = self._settings_store.save_api_key(
+            settings.provider, model_config.api_key, base_url=settings.custom_base_url
+        )
         if not saved_settings or not saved_key:
             self._append_log("部分配置未能保存，本次运行仍将继续。")
         config = ApplicationConfig(
@@ -356,11 +377,15 @@ class MainWindow(QMainWindow):
         model = self.model_edit.text().strip()
         api_key = self.api_key_edit.text().strip()
         profile_dir = self.profile_dir_edit.text().strip() or None
+        base_url = custom_api_base_url(self.base_url_edit.text())
         if not course_url:
             self._validation_error("请输入课程地址。")
             return None
         if not isinstance(provider, str) or not provider:
             self._validation_error("请选择模型服务商。")
+            return None
+        if provider == CUSTOM_MODEL_PROVIDER and not base_url:
+            self._validation_error("请输入有效的 HTTP 或 HTTPS API 地址，地址中请勿包含凭据、参数或片段。")
             return None
         if not model:
             self._validation_error("请输入模型。")
@@ -369,9 +394,12 @@ class MainWindow(QMainWindow):
             self._validation_error("请输入 API Key。")
             return None
         try:
-            model_config = create_model_config(provider=provider, api=api_key, model_name=model)
+            if provider == CUSTOM_MODEL_PROVIDER:
+                model_config = ModelConfig(api_key=api_key, base_url=base_url, model_name=model)
+            else:
+                model_config = create_model_config(provider=provider, api=api_key, model_name=model)
             browser_config = BrowserConfig(headless=False, profile_dir=profile_dir)
-            settings = UserSettings(course_url, provider, model, profile_dir or "")
+            settings = UserSettings(course_url, provider, model, profile_dir or "", base_url)
             return settings, model_config, browser_config
         except ValueError as exc:
             logger.error("GUI configuration validation failed with %s", type(exc).__name__)

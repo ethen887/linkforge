@@ -17,7 +17,7 @@ from linkforge.application import ApplicationConfig
 from linkforge.application.issues import RunIssue
 from linkforge.config import MODEL_PROVIDERS
 from linkforge.ui import MainWindow, RuntimeState
-from linkforge.ui.settings import CREDENTIAL_SERVICE, UserSettings, UserSettingsStore
+from linkforge.ui.settings import CREDENTIAL_SERVICE, CUSTOM_MODEL_PROVIDER, UserSettings, UserSettingsStore
 from tests.fakes import FakeCredentialStore
 
 
@@ -587,6 +587,101 @@ def test_provider_switch_refreshes_key_and_remasks_it(qt_application, isolated_s
         window.close()
 
 
+def test_custom_provider_starts_worker_and_restores_endpoint(
+    qt_application, isolated_settings_store
+) -> None:
+    configs: list[ApplicationConfig] = []
+    fake = BlockingApplication()
+
+    def factory(config: ApplicationConfig) -> BlockingApplication:
+        configs.append(config)
+        return fake
+
+    window = MainWindow(application_factory=factory)
+    try:
+        assert window.base_url_edit.isHidden()
+        window.provider_combo.setCurrentIndex(window.provider_combo.findData(CUSTOM_MODEL_PROVIDER))
+        assert not window.base_url_edit.isHidden()
+        assert window.model_edit.text() == ""
+        window.base_url_edit.setText("  https://relay.example.test/team/v1  ")
+        _fill_valid_form(window, api_key="test-relay-key")
+        window.start_button.click()
+        assert fake.run_started.wait(timeout=2)
+        assert not window.base_url_edit.isEnabled()
+        model_config = configs[0].model_config
+        assert model_config.protocol == "openai"
+        assert model_config.base_url == "https://relay.example.test/team/v1/"
+        assert model_config.model_name == "test-model"
+        assert model_config.api_key == "test-relay-key"
+    finally:
+        fake.release.set()
+        _wait_until(qt_application, lambda: window._thread is None)
+        window.close()
+
+    restored = MainWindow()
+    try:
+        assert restored.provider_combo.currentData() == CUSTOM_MODEL_PROVIDER
+        assert not restored.base_url_edit.isHidden()
+        assert restored.base_url_edit.text() == model_config.base_url
+        assert restored.model_edit.text() == model_config.model_name
+        assert restored.api_key_edit.text() == model_config.api_key
+    finally:
+        restored.close()
+
+
+def test_switching_custom_endpoint_clears_previous_key(qt_application, isolated_settings_store) -> None:
+    endpoint = "https://relay.example.test/v1"
+    isolated_settings_store.save_api_key(CUSTOM_MODEL_PROVIDER, "test-relay-key", base_url=endpoint)
+    isolated_settings_store.save_api_key("openai", "test-openai-key")
+    window = MainWindow()
+    try:
+        window.provider_combo.setCurrentIndex(window.provider_combo.findData("openai"))
+        assert window.api_key_edit.text() == "test-openai-key"
+        window.provider_combo.setCurrentIndex(window.provider_combo.findData(CUSTOM_MODEL_PROVIDER))
+        assert window.api_key_edit.text() == ""
+        window.base_url_edit.setText(endpoint)
+        window.base_url_edit.editingFinished.emit()
+        assert window.api_key_edit.text() == "test-relay-key"
+        window.api_key_toggle.click()
+        window.base_url_edit.setText("https://other.example.test/v1")
+        assert window.api_key_edit.text() == ""
+        assert not window.api_key_toggle.isChecked()
+        window.base_url_edit.editingFinished.emit()
+        assert window.api_key_edit.text() == ""
+        window.provider_combo.setCurrentIndex(window.provider_combo.findData("openai"))
+        assert window.base_url_edit.isHidden()
+        assert window.api_key_edit.text() == "test-openai-key"
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "",
+        "relay.example.test/v1",
+        "https://example.test/?key=test-secret",
+        "https://test-secret@relay.test",
+    ],
+)
+def test_invalid_custom_endpoint_blocks_start(
+    qt_application, isolated_settings_store, monkeypatch, endpoint
+) -> None:
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: None)
+    window = MainWindow()
+    try:
+        window.provider_combo.setCurrentIndex(window.provider_combo.findData(CUSTOM_MODEL_PROVIDER))
+        window.base_url_edit.setText(endpoint)
+        _fill_valid_form(window)
+        window.start_button.click()
+        assert window._thread is None
+        assert "请输入有效的 HTTP 或 HTTPS API 地址" in window.statusBar().currentMessage()
+        assert "test-secret" not in window.statusBar().currentMessage()
+        assert isolated_settings_store.load() == UserSettings()
+    finally:
+        window.close()
+
+
 def test_unknown_saved_provider_uses_default_provider_and_model(
     qt_application, isolated_settings_store
 ) -> None:
@@ -635,15 +730,16 @@ def test_start_saves_validated_values_before_worker_construction(
         )
         return real_save(settings)
 
-    def save_key(provider, api_key):
+    def save_key(provider, api_key, *, base_url):
         events.append("credential")
         assert provider == "openai" and api_key == "test-openai-key"
-        return real_save_key(provider, api_key)
+        return real_save_key(provider, api_key, base_url=base_url)
 
     def factory(config):
         events.append("runtime")
         assert config.course_url == "https://example.test/course"
         assert config.model_config.api_key == "test-openai-key"
+        assert config.model_config.base_url == MODEL_PROVIDERS["openai"]["base_url"]
         assert config.model_config.model_name == "test-model"
         assert config.browser_config.profile_dir == "browser-profile"
         return fake
